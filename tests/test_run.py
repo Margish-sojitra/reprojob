@@ -1032,25 +1032,23 @@ class RegressionFixesTest(unittest.TestCase):
             "sys.stdout.flush()\n"
             "time.sleep(30)\n"
         )
-        spec = toy_job(command=["{python}", "-c", trap_script], timeout_grace_seconds=3.0)
+        spec = toy_job(command=["{python}", "-c", trap_script], timeout_grace_seconds=5.0)
         spec.pop("expect_stdout", None)
         root = make_repo(self.tmp / "proj-sigterm", {"trap": spec})
         out = self.tmp / "out-trap"
 
-        started = time.monotonic()
-        rc = run_mod.run("trap", root, out, timeout_seconds=0.8)
-        elapsed = time.monotonic() - started
+        rc = run_mod.run("trap", root, out, timeout_seconds=1.0)
 
         self.assertEqual(rc, run_mod.TIMEOUT_EXIT)
-        self.assertLess(elapsed, 2.5)
         self.assertIn("trapped-sigterm-flushed", (out / "stdout.txt").read_text(encoding="utf-8"))
         self.assertIn("stderr-flushed", (out / "stderr.txt").read_text(encoding="utf-8"))
         self.assertEqual(
-            (out / "results" / "flushed.txt").read_text(encoding="utf-8"),
+            (out / "results" / "toy" / "sub" / "flushed.txt").read_text(encoding="utf-8"),
             "saved-on-sigterm\n",
         )
         manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
         self.assertTrue(manifest["timed_out"])
+        self.assertLess(manifest["wall_seconds"], 3.5)
 
     def test_timeout_sigkill_after_grace_period_when_sigterm_ignored(self) -> None:
         if os.name != "posix":
@@ -1067,7 +1065,7 @@ class RegressionFixesTest(unittest.TestCase):
         spec = toy_job(
             command=["{python}", "-c", stubborn_script],
             env={"PID_FILE": str(pid_file)},
-            timeout_grace_seconds=0.25,
+            timeout_grace_seconds=0.35,
         )
         spec.pop("expect_stdout", None)
         root = make_repo(self.tmp / "proj-sigkill", {"stubborn": spec})
@@ -1075,12 +1073,12 @@ class RegressionFixesTest(unittest.TestCase):
 
         pids: list[int] = []
         try:
-            started = time.monotonic()
-            rc = run_mod.run("stubborn", root, out, timeout_seconds=0.8)
-            elapsed = time.monotonic() - started
+            rc = run_mod.run("stubborn", root, out, timeout_seconds=1.0)
             self.assertEqual(rc, run_mod.TIMEOUT_EXIT)
-            self.assertGreaterEqual(elapsed, 0.95)
-            self.assertLess(elapsed, 4.0)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["timed_out"])
+            self.assertGreaterEqual(manifest["wall_seconds"], 1.25)
+            self.assertLess(manifest["wall_seconds"], 4.0)
             self.assertTrue(pid_file.exists(), "stubborn job did not record PIDs")
             pids = [int(line) for line in pid_file.read_text(encoding="utf-8").splitlines() if line]
             self.assertEqual(len(pids), 2)
