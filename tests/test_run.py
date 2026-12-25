@@ -212,6 +212,36 @@ class RunJobTest(unittest.TestCase):
             ]
         )
 
+    def test_stdout_line_endings_are_reported_without_relaxing_exact_checks(self) -> None:
+        command = ["{python}", "-c", "import sys; sys.stdout.buffer.write(b'hello\\r\\n')"]
+        jobs = {
+            "stdout": toy_job(command=command),
+            "with-hash-mismatch": toy_job(command=command, expect_sha256={"toy/missing.txt": "0" * 64}),
+        }
+        root = make_repo(self.tmp, jobs)
+        expected = root / "toy" / "expected.txt"
+        for index, (name, data, code, message) in enumerate(
+            [
+                ("stdout", b"hello\n", run_mod.MISMATCH_EXIT, "only in CRLF/LF line endings"),
+                ("stdout", b"hello\r\n", 0, "exit 0"),
+                ("stdout", b"other\n", run_mod.MISMATCH_EXIT, "output differs from expect_stdout"),
+                (
+                    "with-hash-mismatch",
+                    b"hello\n",
+                    run_mod.MISMATCH_EXIT,
+                    "output differs from expect_stdout",
+                ),
+            ]
+        ):
+            with self.subTest(name=name, expected=data):
+                expected.write_bytes(data)
+                out = self.tmp / f"line-endings-{index}"
+                with mock.patch("builtins.print") as print_output:
+                    self.assertEqual(run_mod.run(name, root, out), code)
+                print_output.assert_called_once()
+                self.assertIn(message, print_output.call_args.args[0])
+                self.assertEqual((out / "stdout.txt").read_bytes(), b"hello\r\n")
+
     def test_a_job_killed_by_a_signal_exits_128_plus_the_signal_number(self) -> None:
         """A signal death is recorded and returned as 128 + N, not as a negative code."""
         if os.name != "posix":

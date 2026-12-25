@@ -1558,12 +1558,17 @@ def run(
         env_info["job_python_env"] = {name: env.get(name) for name in JOB_PYTHON_ENV_RECORDED}
         enforce = env_info["matches_lock"] is not False
         stdout_ok: bool | None = None
+        stdout_line_endings_differ = False
         if expected_stdout_bytes is not None:
-            stdout_ok = (
-                not truncated
-                and log_error is None
-                and (out / "stdout.txt").read_bytes() == expected_stdout_bytes
-            )
+            stdout_ok = False
+            if not truncated and log_error is None:
+                stdout_bytes = (out / "stdout.txt").read_bytes()
+                stdout_ok = stdout_bytes == expected_stdout_bytes
+                if not stdout_ok:
+                    stdout_line_endings_differ = stdout_bytes.replace(
+                        b"\r\n", b"\n"
+                    ) == expected_stdout_bytes.replace(b"\r\n", b"\n")
+                del stdout_bytes
         sums = {}
         for rel, h in sorted(spec["expect_sha256"].items()):
             got = after.get(rel)
@@ -1627,6 +1632,8 @@ def run(
         note = f" (strict lock check failed: {', '.join(manifest['strict_lock_problems'])})"
     elif code == MISMATCH_EXIT:
         note = " (output differs from expect_stdout or expect_sha256)"
+        if stdout_line_endings_differ and all(check["ok"] for check in sums.values()):
+            note = " (stdout differs from expect_stdout only in CRLF/LF line endings)"
     elif exact_ok:
         note = ""
     else:
