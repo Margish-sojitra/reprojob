@@ -984,6 +984,7 @@ def _verify_dir(
                 "job": manifest["job"],
                 "exit_code": exit_code,
                 "timed_out": manifest["timed_out"],
+                "launch_error": manifest.get("launch_error"),
                 "wall_seconds": wall_seconds,
                 "git_commit": manifest["git_commit"],
                 "kernel": boot.get("kernel"),
@@ -1014,6 +1015,12 @@ def _verify_dir(
     if isinstance(post_run_error, str):
         print(f"verify: the run failed after the job ended: {post_run_error}", file=sys.stderr)
         return POST_RUN_ERROR_EXIT, True
+    launch_error = manifest.get("launch_error")
+    if isinstance(launch_error, str):
+        # reprojob run writes 126 or 127 here, but this manifest was downloaded: a run that says
+        # it could not start never ends with 0.
+        print(f"verify: the job's command could not be started: {launch_error}", file=sys.stderr)
+        return int(exit_code) or POST_RUN_ERROR_EXIT, True
     if strict and problems and int(exit_code) == 0:
         print("verify: --strict: treating the warnings above as a failed check", file=sys.stderr)
         return MISMATCH_EXIT, True

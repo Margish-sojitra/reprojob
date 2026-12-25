@@ -32,7 +32,10 @@ Exit status:
     - ``3``: job exited 0, but ``expect_stdout`` or ``expect_sha256`` differed under a matching lock.
     - ``4``: with ``--strict``, job exited 0, but no lock file is configured or the runtime does not
       match it (``strict_lock_problems`` in the manifest says what differed).
-    - ``124``: job exceeded its timeout.
+    - ``124``: job exceeded its timeout (``timed_out`` in the manifest).
+    - ``126``: the command was found but could not be started, for example without execute
+      permission or when the file is not a valid executable (``launch_error`` in the manifest).
+    - ``127``: the command was not found (``launch_error`` in the manifest).
     - Otherwise: the job's own exit code.
 """
 
@@ -41,6 +44,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import errno
 import fnmatch
 import hashlib
 import json
@@ -82,6 +86,11 @@ SKIP_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 COMMIT_MARKER = ".reprojob-commit"
 INVENTORY_DIR = ".reprojob-inventories"
 TIMEOUT_EXIT = 124
+# The job's command could not be started: 127 when it was not found, 126 for every other
+# reason (no permission, not a valid executable, ...), as POSIX shells do. A job can return
+# these codes itself; `launch_error` in the manifest tells the two apart.
+NOT_FOUND_EXIT = 127
+CANNOT_START_EXIT = 126
 MISMATCH_EXIT = 3
 STRICT_LOCK_EXIT = 4
 MANIFEST_VERSION = 1
@@ -1286,6 +1295,15 @@ def _pump(src: IO[bytes], dst: IO[bytes], limit: int, state: dict[str, Any]) -> 
         pass
 
 
+def _group_exists(pgid: int) -> bool:
+    """Whether a process group still has a member that can be signalled."""
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    return True
+
+
 def _signal_process_group(proc: subprocess.Popen[bytes], sig: int) -> None:
     """Send ``sig`` to ``proc``'s process group on POSIX, falling back to ``proc`` itself."""
     try:
@@ -1303,13 +1321,24 @@ def _stop_timed_out(proc: subprocess.Popen[bytes], grace_seconds: float) -> None
     """Stop a timed-out job, waiting up to ``grace_seconds`` after SIGTERM before SIGKILL."""
     if os.name == "posix":
         if grace_seconds > 0:
+            deadline = time.monotonic() + grace_seconds
             _signal_process_group(proc, signal.SIGTERM)
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=grace_seconds)
+            # A shell or wrapper ends at once on SIGTERM; the program it started may still be saving.
+            while time.monotonic() < deadline and _group_exists(proc.pid):
+                time.sleep(0.05)
         _signal_process_group(proc, signal.SIGKILL)
     else:
         proc.kill()
     proc.wait()
+
+
+def launch_error_text(exc: OSError) -> str:
+    """Say why a command could not be started, without the paths that ``str(exc)`` names."""
+    reason = exc.strerror or type(exc).__name__
+    name = errno.errorcode.get(exc.errno) if isinstance(exc.errno, int) else None
+    return f"{reason} ({name})" if name else reason
 
 
 def _execute(
@@ -1321,12 +1350,13 @@ def _execute(
     max_log_bytes: int,
     *,
     timeout_grace_seconds: float = DEFAULT_TIMEOUT_GRACE_SECONDS,
-) -> tuple[int, bool, bool, str | None]:
+) -> tuple[int, bool, bool, str | None, str | None]:
     """Run ``cmd`` with output captured to ``out``.
 
-    Returns (exit code, timed out, truncated, log error). Each of ``stdout.txt`` and
-    ``stderr.txt`` keeps at most ``max_log_bytes`` bytes. The log error says why a log could
-    not be written; the job still runs to its own end.
+    Returns (exit code, timed out, truncated, log error, launch error). Each of ``stdout.txt``
+    and ``stderr.txt`` keeps at most ``max_log_bytes`` bytes. The log error says why a log could
+    not be written; the job still runs to its own end. The launch error says why the command
+    could not be started at all, and is ``None`` when it started.
     """
     timed_out = False
     state: dict[str, Any] = {"truncated": False, "log_error": None}
@@ -1342,12 +1372,8 @@ def _execute(
             )
         except OSError as exc:
             _write_log(se, f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode(), state)
-            code = (
-                127
-                if isinstance(exc, FileNotFoundError)
-                else (126 if isinstance(exc, PermissionError) else 2)
-            )
-            return code, False, False, state["log_error"]
+            code = NOT_FOUND_EXIT if isinstance(exc, FileNotFoundError) else CANNOT_START_EXIT
+            return code, False, False, state["log_error"], launch_error_text(exc)
         assert proc.stdout is not None and proc.stderr is not None
         pumps = [
             threading.Thread(target=_pump, args=(stream, dst, max_log_bytes, state), daemon=True)
@@ -1380,7 +1406,7 @@ def _execute(
         if state["truncated"]:
             note = f"reprojob: output cut at {max_log_bytes} bytes per stream\n"
             _write_log(se, note.encode(), state)
-    return code, timed_out, state["truncated"], state["log_error"]
+    return code, timed_out, state["truncated"], state["log_error"], None
 
 
 def run(
@@ -1485,7 +1511,7 @@ def run(
         cmd = [python if c == "{python}" else c for c in spec["command"]]
         env = job_environment(spec)
         started, t0 = utc_now(), time.monotonic()
-        code, timed_out, truncated, log_error = _execute(
+        code, timed_out, truncated, log_error, launch_error = _execute(
             cmd,
             work_cwd,
             env,
@@ -1529,6 +1555,7 @@ def run(
         "exit_code": code,
         "signal": killed_by,
         "timed_out": timed_out,
+        "launch_error": launch_error,
         "output_truncated": truncated,
         "strict": strict,
         "strict_lock_problems": None,
@@ -1587,12 +1614,17 @@ def run(
         env_info["job_python_env"] = {name: env.get(name) for name in JOB_PYTHON_ENV_RECORDED}
         enforce = env_info["matches_lock"] is not False
         stdout_ok: bool | None = None
+        stdout_line_endings_differ = False
         if expected_stdout_bytes is not None:
-            stdout_ok = (
-                not truncated
-                and log_error is None
-                and (out / "stdout.txt").read_bytes() == expected_stdout_bytes
-            )
+            stdout_ok = False
+            if not truncated and log_error is None:
+                stdout_bytes = (out / "stdout.txt").read_bytes()
+                stdout_ok = stdout_bytes == expected_stdout_bytes
+                if not stdout_ok:
+                    stdout_line_endings_differ = stdout_bytes.replace(
+                        b"\r\n", b"\n"
+                    ) == expected_stdout_bytes.replace(b"\r\n", b"\n")
+                del stdout_bytes
         sums = {}
         for rel, h in sorted(spec["expect_sha256"].items()):
             got = after.get(rel)
@@ -1648,12 +1680,16 @@ def run(
     manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
     if post_error is not None:
         raise JobError(f"{post_error} (job exit {code}; manifest kept at {manifest_path})")
-    if timed_out:
+    if launch_error is not None:
+        note = f" (the command could not be started: {launch_error})"
+    elif timed_out:
         note = " (timed out)"
     elif strict_failed:
         note = f" (strict lock check failed: {', '.join(manifest['strict_lock_problems'])})"
     elif code == MISMATCH_EXIT:
         note = " (output differs from expect_stdout or expect_sha256)"
+        if stdout_line_endings_differ and all(check["ok"] for check in sums.values()):
+            note = " (stdout differs from expect_stdout only in CRLF/LF line endings)"
     elif exact_ok:
         note = ""
     else:

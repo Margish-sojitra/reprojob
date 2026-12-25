@@ -25,12 +25,13 @@ from reprojob.run import MISMATCH_EXIT, SYMLINK_PREFIX
 from reprojob.verify import (
     POST_RUN_ERROR_EXIT,
     VerifyError,
+    run_failure,
     unenforced_problems,
     verify_run_dir,
 )
 
 INTOTO_STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
-PREDICATE_TYPE = "https://github.com/javadzareei/reprojob/blob/main/docs/attestation.md#v1"
+PREDICATE_TYPE = "https://github.com/javadzareei/reprojob/blob/main/docs/attestation-v1.md"
 STATEMENT_FILE = "attestation.intoto.json"
 PREDICATE_FILE = "attestation.predicate.json"
 HOST_DETAIL_KEYS = (
@@ -49,7 +50,7 @@ class AttestError(Exception):
 
 
 class PostRunError(AttestError):
-    """Raised when refusing to attest a run that recorded a ``post_run_error``."""
+    """Raised when refusing to attest a run that recorded a ``post_run_error`` or ``launch_error``."""
 
 
 def _canonical_sha256(obj: Any) -> str:
@@ -135,9 +136,9 @@ def build_attestation(
     """Verify ``out_dir`` and construct ``(statement, warnings, strict_failed)``."""
     verified = verify_run_dir(out_dir)
     manifest = verified["manifest"]
-    post_run_error = manifest.get("post_run_error")
-    if isinstance(post_run_error, str):
-        raise PostRunError(f"the run failed after the job ended: {post_run_error}")
+    failure = run_failure(manifest)
+    if failure is not None:
+        raise PostRunError(failure)
     env = manifest["environment"]
     problems = unenforced_problems(manifest, env)
     if strict and problems:

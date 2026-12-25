@@ -175,8 +175,8 @@ def validate_timeout_grace(value: object, what: str) -> float:
     if (
         not isinstance(value, (int, float))
         or isinstance(value, bool)
-        or not math.isfinite(value)
         or not 0 <= value <= 3600
+        or not math.isfinite(value)
     ):
         raise ConfigError(f"{what} must be a number between 0 and 3600")
     return float(value)

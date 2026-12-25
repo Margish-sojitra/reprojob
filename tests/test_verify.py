@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -249,6 +250,99 @@ class VerifyRunTests(unittest.TestCase):
         summary = json.loads(jout.getvalue())
         self.assertFalse(summary["verified"])
         self.assertEqual(summary["post_run_error"], "mounted data changed during the run")
+
+
+class DamagedRunFolderTests(unittest.TestCase):
+    """Each way to damage a run folder is refused with its own message."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(run_mod._rmtree_force, self.tmp)
+        self.run_dir = _build_run_dir(self.tmp)
+
+    def _manifest(self) -> dict[str, Any]:
+        return json.loads((self.run_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    def _save(self, manifest: dict[str, Any]) -> None:
+        (self.run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def _assert_refused(self, message: str) -> None:
+        with self.assertRaisesRegex(verify_mod.VerifyError, re.escape(message)):
+            verify_mod.verify_run_dir(self.run_dir)
+
+    def _assert_symlink_refused(self, name: str, message: str) -> None:
+        path = self.run_dir / name
+        target = self.run_dir / "target"  # inside the folder, so only the link itself is wrong
+        shutil.move(path, target)
+        try:
+            path.symlink_to(target)
+        except OSError:
+            # Windows without Developer Mode lacks symlink creation privileges; exercise the guard via mock.
+            shutil.copy(target, path)
+            is_symlink = Path.is_symlink
+            with mock.patch.object(Path, "is_symlink", lambda p: p == path or is_symlink(p)):
+                self._assert_refused(message)
+        else:
+            self._assert_refused(message)
+
+    def test_wrong_manifest_fields(self) -> None:
+        cases = [
+            ({"results": {}}, "manifest.json missing results list"),
+            ({"timed_out": None}, "manifest.json missing boolean timed_out"),
+            ({"wall_seconds": True}, "manifest.json missing numeric wall_seconds"),
+            ({"git_commit": 7}, "manifest.json missing valid git_commit"),
+            ({"post_run_error": 7}, "manifest.json post_run_error must be a string or null"),
+            ({"inputs": []}, "manifest.json inputs must be an object"),
+            ({"stdout_sha256": "abc"}, "missing or invalid hash for stdout.txt"),
+        ]
+        clean = self._manifest()
+        for change, message in cases:
+            with self.subTest(change=change):
+                self._save({**clean, **change})
+                self._assert_refused(message)
+
+    def test_missing_manifest_fields(self) -> None:
+        clean = self._manifest()
+        for key, message in (
+            ("timed_out", "manifest.json missing boolean timed_out"),
+            ("git_commit", "manifest.json missing valid git_commit"),
+        ):
+            with self.subTest(key=key):
+                self._save({k: v for k, v in clean.items() if k != key})
+                self._assert_refused(message)
+
+    def test_wrong_inputs_listing(self) -> None:
+        clean = self._manifest()
+        for change, message in (
+            ({"sha256_of_listing": "abc"}, "manifest.json has invalid inputs listing"),
+            ({"files": 2}, "manifest.json inputs file count does not match digests"),
+        ):
+            with self.subTest(change=change):
+                self._save({**clean, "inputs": {**clean["inputs"], **change}})
+                self._assert_refused(message)
+
+    def test_wrong_result_entries(self) -> None:
+        clean = self._manifest()
+        entry = clean["results"][0]
+        changed = "1 result files missing, unsafe, or changed: "
+        for results, message in (
+            ([entry, "out.txt"], changed + "['<invalid-entry>']"),
+            ([entry, entry], changed + "['out.txt']"),
+            ([{**entry, "bytes": entry["bytes"] + 1}], changed + "['out.txt']"),
+        ):
+            with self.subTest(results=results):
+                self._save({**clean, "results": results})
+                self._assert_refused(message)
+
+    def test_manifest_that_is_not_utf8(self) -> None:
+        (self.run_dir / "manifest.json").write_bytes(b"\xff\xfe{}")
+        self._assert_refused("no readable manifest.json (")
+
+    def test_manifest_symlink(self) -> None:
+        self._assert_symlink_refused("manifest.json", "unsafe manifest.json path")
+
+    def test_stdout_symlink(self) -> None:
+        self._assert_symlink_refused("stdout.txt", "missing file stdout.txt")
 
 
 if __name__ == "__main__":
